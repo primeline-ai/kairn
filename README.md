@@ -7,6 +7,8 @@
 
 > Context-aware knowledge engine for AI assistants.
 
+[![Kairn on DevHunt](https://devhunt.org/badge/kairn.svg)](https://devhunt.org/tool/kairn)
+
 <!-- mcp-name: io.github.primeline-ai/kairn -->
 
 **Status: pre-1.0.** In daily use since February 2026, with a test suite that runs on Linux, macOS and Windows (see [Development](https://github.com/primeline-ai/kairn/blob/v0.3.2/README.md#development)) and a published
