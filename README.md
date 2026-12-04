@@ -3,7 +3,7 @@
 
 ![kairn](https://raw.githubusercontent.com/primeline-ai/kairn/main/assets/hero.png)
 
-<video src="https://github.com/user-attachments/assets/dbaea32c-f88c-4669-935e-2912ef7d7857" controls>Watch the 30-second tour on <a href="https://github.com/primeline-ai/kairn">GitHub</a>.</video>
+[![Watch the Kairn trailer on YouTube](https://img.youtube.com/vi/ZmOoNNHvsiw/maxresdefault.jpg)](https://youtu.be/ZmOoNNHvsiw)
 
 > Context-aware knowledge engine for AI assistants.
 
