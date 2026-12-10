@@ -1,17 +1,20 @@
 """The README and the benchmark command do what a new reader is told they do.
 
-Each test runs the real CLI or reads the real command tree, so the docs cannot
-drift away from either one without a failure here.
+The CLI tree, the server tool registry, the source tree and pyproject.toml
+are the sources of truth. The tests also run CLI examples.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tomllib
+from collections import Counter
 from pathlib import Path
 
 import click
@@ -300,3 +303,144 @@ def test_the_demo_warning_names_what_it_writes() -> None:
     demo_help = _flat(_ok("demo", "--help"))
     assert "sample data" in demo_help
     assert "Interactive" not in demo_help
+
+
+async def _registered_tool_names(db_path: Path) -> list[str]:
+    from kairn.server import create_server
+
+    server = create_server(str(db_path))
+    if hasattr(server, "list_tools"):
+        return [tool.name for tool in await server.list_tools()]
+    return list(await server.get_tools())
+
+
+@pytest.fixture
+def registered_tool_names(tmp_path: Path) -> list[str]:
+    return asyncio.run(_registered_tool_names(tmp_path / "unused.db"))
+
+
+def _tool_groups() -> list[tuple[str, int, list[str]]]:
+    heading = re.search(r"^## \d+ Tools \(`?kn_`? prefix\)", README, re.MULTILINE)
+    assert heading, "README is missing the MCP tools section"
+    section = re.split(r"\n## ", README[heading.end():], maxsplit=1)[0]
+    groups = []
+    for block in section.split("\n### ")[1:]:
+        title, _, body = block.partition("\n")
+        group = re.fullmatch(r"(.+?) \((\d+)\)", title.strip())
+        assert group, f"README tool group needs a name and count: {title}"
+        names = re.findall(r"^\|\s*`(kn_\w+)`\s*\|", body, re.MULTILINE)
+        groups.append((group[1], int(group[2]), names))
+    assert groups, "README MCP tools section has no groups"
+    return groups
+
+
+def _project_tree() -> str:
+    section = re.search(
+        r"^### Project Structure\s*\n```[^\n]*\nsrc/kairn/\n(.*?)^```",
+        README,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert section, "README is missing the Project Structure tree rooted at src/kairn/"
+    return section[1].rstrip()
+
+
+def test_readme_mcp_tool_totals(registered_tool_names: list[str]) -> None:
+    total = len(registered_tool_names)
+    count = r"(\d+)[ \t]+(?:MCP[ \t]+)?tools?\b"
+    claims = (
+        ("feature bullet", README, rf"^- \*\*{count}\*\*"),
+        ("Quick Start", README, rf"^Restart your editor\. Kairn's {count} appear\b"),
+        ("Which tool when", README, rf"^### Which tool when\n\n{count}"),
+        ("tools heading", README, rf"^## {count} \(`?kn_`? prefix\)"),
+        ("architecture block", README, rf"^FastMCP Server \({count}\)$"),
+        ("server.py tree comment", _project_tree(), rf"^[├└]── server\.py[ \t]+#.*\+ {count}"),
+    )
+    for site, text, pattern in claims:
+        counts = re.findall(pattern, text, re.IGNORECASE | re.MULTILINE)
+        assert counts, f"README {site} is missing its MCP tool total"
+        assert all(int(value) == total for value in counts), (
+            f"README {site} claims {counts} tools with {total} registered tools"
+        )
+
+
+def test_readme_tool_groups(registered_tool_names: list[str]) -> None:
+    groups = _tool_groups()
+    for group, count, names in groups:
+        assert count == len(names), (
+            f"README {group} heading claims {count} tools with {len(names)} rows"
+        )
+
+    documented = Counter(name for _, _, names in groups for name in names)
+    expected = Counter(dict.fromkeys(registered_tool_names, 1))
+    assert documented == expected, (
+        f"README tool rows missing {dict(expected - documented)} "
+        f"or unknown/repeated {dict(documented - expected)}"
+    )
+
+
+def test_readme_project_structure() -> None:
+    group_counts = {group: count for group, count, _ in _tool_groups()}
+    tree_groups = {
+        "GraphEngine": "Graph",
+        "ProjectMemory": "Project Memory",
+        "ExperienceEngine": "Experience Memory",
+        "IdeaEngine": "Ideas",
+        "IntelligenceLayer": "Intelligence",
+    }
+    source = ROOT / "src" / "kairn"
+    paths = [source]
+    documented = set()
+    errors = []
+    for line in _project_tree().splitlines():
+        entry = re.fullmatch(r"((?:[│ ] {3})*)[├└]── (\S+)(?:\s+#\s*(.*))?", line)
+        assert entry, f"README Project Structure has an invalid tree entry: {line}"
+        indent, name, comment = entry.groups()
+        depth = len(indent) // 4
+        assert depth < len(paths), f"README Project Structure has no parent for {name}"
+        path = paths[depth] / name
+        documented.add(path)
+        paths[depth + 1:] = [path] if name.endswith("/") else []
+        exists = path.is_dir() if name.endswith("/") else path.is_file()
+        if not exists:
+            errors.append(f"{path.relative_to(ROOT)} is missing")
+
+        if count := re.search(r"\((\d+) tools?\)", comment or "", re.IGNORECASE):
+            label = comment[:count.start()].strip()
+            group = tree_groups.get(label, label)
+            expected = group_counts.get(group)
+            if expected != int(count[1]):
+                errors.append(f"{label} claims {count[1]} tools, {group} heading count is {expected}")
+
+    expected_paths = set()
+    for module in source.rglob("*.py"):
+        if "__pycache__" in module.relative_to(source).parts or not module.is_file():
+            continue
+        if module.name != "__init__.py":
+            expected_paths.add(module)
+        expected_paths.update(parent for parent in module.parents if source in parent.parents)
+    if (source / "schema").is_dir():
+        expected_paths.add(source / "schema")
+    for path in sorted(expected_paths - documented):
+        errors.append(f"{path.relative_to(ROOT)} is missing from the README tree")
+
+    assert not errors, "README Project Structure: " + ", ".join(errors)
+
+
+def test_readme_python_floor() -> None:
+    with (ROOT / "pyproject.toml").open("rb") as config:
+        requirement = tomllib.load(config)["project"]["requires-python"]
+    floor = re.search(r"(?:^|,)\s*>=\s*(\d+(?:\.\d+)+)", requirement)
+    assert floor, f"pyproject.toml requires-python has no inclusive floor: {requirement}"
+    install_claims = re.findall(
+        r"^\|[ \t]*PyPI[ \t]*\|([^|\n]*)\|", README, re.IGNORECASE | re.MULTILINE
+    )
+    versions = re.findall(
+        r"\bPython\s+`?\s*(?:>=\s*)?(\d+(?:\.\d+)+)",
+        "\n".join(install_claims),
+        re.IGNORECASE,
+    )
+    assert versions, f"README is missing the Python floor ({requirement} in pyproject.toml)"
+    expected_floor = tuple(map(int, floor[1].split(".")))
+    assert all(tuple(map(int, version.split("."))) == expected_floor for version in versions), (
+        f"README Python floor {versions} disagrees with pyproject.toml requires-python {requirement}"
+    )
