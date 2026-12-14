@@ -40,7 +40,7 @@ For other clients, see [Quick Start](https://github.com/primeline-ai/kairn/blob/
 
 | Route | Who it is for | Command |
 |---|---|---|
-| PyPI | anyone with Python, and every MCP client | `pip install kairn-ai` |
+| PyPI | anyone with Python 3.11 or newer, and every MCP client | `pip install kairn-ai` |
 | MCP Bundle (`.mcpb`) | Claude Desktop and other bundle-aware apps; no Python install needed | download from [Releases](https://github.com/primeline-ai/kairn/releases) and open it |
 | Claude Code | one line, uses the PyPI install | `claude mcp add kairn -- kairn serve --init ~/brain` |
 | Codex | one line, uses the PyPI install | `codex mcp add kairn -- kairn serve --init ~/brain` |
@@ -285,7 +285,7 @@ relevance(t) = initial_score × e^(-decay_rate × days)
 Half-lives are calibrated against the real access tail of a production experience store, not guessed (one exception: `preference` is a new type with no access history yet, so its value is a documented initial estimate until real data accumulates).
 
 **Confidence routing** via `kn_learn`:
-- `high` → Permanent node + experience (no decay)
+- `high` → Permanent node plus an experience that decays at the normal rate for its type.
 - `medium` → Experience with 2× decay
 - `low` → Experience with 4× decay
 - Auto-promotion: 5+ accesses → permanent node
@@ -296,7 +296,7 @@ Half-lives are calibrated against the real access tail of a production experienc
 ![Kairn benchmark scorecard: 56.2% overall on LongMemEval-S, 500 questions scored, per-category accuracy from 91.4% down to a published 10.0% weak cell](https://raw.githubusercontent.com/primeline-ai/kairn/main/assets/benchmark-scorecard.png)
 
 Kairn scored **56.2% overall on LongMemEval-S** in the 2026-06-12 run (500/500 questions scored,
-GPT-4o reader + judge, single run, 0 errors). These are the real per-category
+GPT-4o reader + judge, single run, 0 errors). This was the author's own run, with an accuracy harness that is not bundled here ([BENCHMARKS.md](https://github.com/primeline-ai/kairn/blob/main/BENCHMARKS.md#reproducing)). These are the real per-category
 numbers, including the bad ones - each red cell links to its diagnosis:
 
 | Category | n | Accuracy | Diagnosis |
@@ -471,16 +471,38 @@ src/kairn/
 ├── core/
 │   ├── graph.py           # GraphEngine (6 tools)
 │   ├── memory.py          # ProjectMemory (3 tools)
-│   ├── experience.py      # ExperienceEngine (4 tools)
+│   ├── experience.py      # ExperienceEngine (5 tools)
 │   ├── ideas.py           # IdeaEngine (2 tools)
 │   ├── intelligence.py    # IntelligenceLayer (5 tools)
+│   ├── embeddings.py      # Optional local embeddings for semantic recall
+│   ├── fts.py             # Full-text search query shaping
 │   └── router.py          # ContextRouter
 ├── storage/
 │   ├── base.py            # Storage interface
+│   ├── _connect.py        # Database connection helper
+│   ├── metadata_store.py  # User, organization, and workspace metadata
 │   └── sqlite_store.py    # SQLite + FTS5 implementation
+├── relevance.py           # Search result relevance
+├── diagnostic/            # Diagnostic (1 tool): kn_doctor
+│   ├── checks.py
+│   └── registry.py
+├── importers/             # Bulk history importers
+│   ├── claude_code.py
+│   ├── git.py
+│   └── redact.py
+├── schema/                # Database schema and triggers
 ├── models/                # Data models
+│   ├── edge.py
+│   ├── experience.py
+│   ├── idea.py
+│   ├── node.py
+│   └── project.py
 ├── events/                # Event bus
+│   ├── bus.py
+│   └── types.py
 └── auth/                  # JWT + RBAC (team feature)
+    ├── jwt.py
+    └── permissions.py
 ```
 
 ## Performance
@@ -526,7 +548,7 @@ MIT
 | [**Evolving Lite**](https://github.com/primeline-ai/evolving-lite) | Self-improving Claude Code plugin - memory, delegation, self-correction | [Blog](https://primeline.cc/blog/knowledge-architecture) |
 | [**Kairn**](https://github.com/primeline-ai/kairn) | Persistent knowledge graph with context routing for AI | [Blog](https://primeline.cc/blog/knowledge-architecture) |
 | [**tmux Orchestration**](https://github.com/primeline-ai/claude-tmux-orchestration) | Parallel Claude Code sessions with heartbeat monitoring | [Blog](https://primeline.cc/blog/tmux-orchestration) |
-| [**UPF**](https://github.com/primeline-ai/universal-planning-framework) | 3-stage planning with adversarial hardening | [Blog](https://primeline.cc/blog/planning-framework-dsv-reasoning) |
+| [**UPF**](https://github.com/primeline-ai/universal-planning-framework) | multi-stage planning with adversarial hardening | [Blog](https://primeline.cc/blog/planning-framework-dsv-reasoning) |
 | [**Quantum Lens**](https://github.com/primeline-ai/quantum-lens) | 7 cognitive lenses for multi-perspective analysis | [Blog](https://primeline.cc/blog/quantum-lens-multi-agent-analysis) |
 | [**PrimeLine Skills**](https://github.com/primeline-ai/primeline-skills) | 5 production-grade workflow skills for Claude Code | [Blog](https://primeline.cc/blog/score-based-auto-delegation) |
 | [**Starter System**](https://github.com/primeline-ai/claude-code-starter-system) | Lightweight session memory and handoffs | [Blog](https://primeline.cc/blog/session-management) |
