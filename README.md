@@ -446,6 +446,10 @@ embedding_model: bge-m3                 # ollama pull bge-m3
 embedding_host: http://localhost:11434
 semantic_recall_floor: 0.5              # cosine floor below which semantic recall abstains
 semantic_recall_top_n: 30               # keyword candidates reranked by embeddings
+semantic_writeback: false              # save missing or outdated vectors computed during semantic recall
+unlocked_reads: false                  # let MCP reads on a file-backed store overlap writes
+count_reads_as_use: true               # count returned experiences as accesses
+auto_link: true                        # automatically link related new nodes
 experience_min_match: 0.0              # match floor for experience recall, 0.0-1.0; 0 turns it off
 ```
 

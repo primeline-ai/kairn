@@ -69,6 +69,11 @@ class Config:
     confidence_multiplier_medium: float = 2.0
     confidence_multiplier_low: float = 4.0
 
+    semantic_writeback: bool = False
+    unlocked_reads: bool = False
+    count_reads_as_use: bool = True
+    auto_link: bool = True
+
     @classmethod
     def load(cls, workspace_path: Path | None = None) -> Config:
         """Load config from YAML file, env vars, then defaults."""
@@ -151,6 +156,10 @@ class Config:
             "semantic_recall_floor": self.semantic_recall_floor,
             "semantic_recall_top_n": self.semantic_recall_top_n,
             "experience_min_match": self.experience_min_match,
+            "semantic_writeback": self.semantic_writeback,
+            "unlocked_reads": self.unlocked_reads,
+            "count_reads_as_use": self.count_reads_as_use,
+            "auto_link": self.auto_link,
         }
         with open(config_file, "w", encoding="utf-8") as f:
             yaml.dump(data, f, default_flow_style=False)

@@ -364,6 +364,8 @@ class IntelligenceLayer:
         semantic_floor: float = 0.5,
         experience_min_match: float = 0.0,
         semantic_top_n: int = 30,
+        semantic_writeback: bool = False,
+        count_reads_as_use: bool = True,
     ) -> None:
         self.store = store
         self.event_bus = event_bus
@@ -384,6 +386,8 @@ class IntelligenceLayer:
         # flood the result set, which is what made the semantic win invisible.
         self.experience_min_match = experience_min_match
         self.semantic_top_n = semantic_top_n
+        self.semantic_writeback = semantic_writeback
+        self.count_reads_as_use = count_reads_as_use
 
     async def _log_node_access(
         self, activity_type: str, node_ids: list[str]
@@ -413,6 +417,17 @@ class IntelligenceLayer:
             await self.store.log_activities(entries)
         except Exception:
             logger.debug("Failed to log node access for %s", activity_type, exc_info=True)
+
+    async def _touch_accessed_experiences(self, exp_ids: list[str]) -> bool:
+        """Update use counts without failing the read if the write fails."""
+        try:
+            await self.experience.touch_accessed(exp_ids)
+        except Exception:
+            logger.warning(
+                "Failed to update use counts for %d experiences", len(exp_ids), exc_info=True
+            )
+            return False
+        return True
 
     async def learn(
         self,
@@ -701,6 +716,7 @@ class IntelligenceLayer:
 
         scored: list[tuple[float, dict[str, Any]]] = []
         missing: list[dict[str, Any]] = []
+        computed: list[tuple[dict[str, Any], list[float]]] = []
         for row in candidates:
             blob = row.get("embedding")
             if blob and row.get("embedding_model") == self.embedder_model:
@@ -719,7 +735,10 @@ class IntelligenceLayer:
                 fresh = []
             for row, vec in zip(missing, fresh, strict=False):
                 if vec:
-                    scored.append((cosine(qvec, normalize(vec)), row))
+                    vector = normalize(vec)
+                    scored.append((cosine(qvec, vector), row))
+                    if self.semantic_writeback:
+                        computed.append((row, vector))
 
         scored.sort(key=lambda item: item[0], reverse=True)
         # A caller's min_relevance still tightens the node gate (it can only
@@ -747,6 +766,11 @@ class IntelligenceLayer:
             )
             if len(out) >= limit:
                 break
+        if computed and self.embedder_model is not None:
+            try:
+                await self.store.save_recall_embeddings(self.embedder_model, computed)
+            except Exception:
+                logger.warning("Semantic recall embedding write-back failed", exc_info=True)
         return out
 
     async def recall(
@@ -876,8 +900,11 @@ class IntelligenceLayer:
         if kept_node_ids:
             await self._log_node_access("node_recall", kept_node_ids)
         kept_exp_ids = [r["id"] for r in results if r.get("source") == "experience"]
-        if kept_exp_ids:
-            await self.experience.touch_accessed(kept_exp_ids)
+        if (
+            self.count_reads_as_use
+            and kept_exp_ids
+            and await self._touch_accessed_experiences(kept_exp_ids)
+        ):
             kept = set(kept_exp_ids)
             for exp in experiences:
                 if exp.id in kept:
@@ -1015,8 +1042,11 @@ class IntelligenceLayer:
         if kept_node_ids:
             await self._log_node_access("node_crossref", kept_node_ids)
         kept_exp_ids = [r["id"] for r in results if r.get("source") == "experience"]
-        if kept_exp_ids:
-            await self.experience.touch_accessed(kept_exp_ids)
+        if (
+            self.count_reads_as_use
+            and kept_exp_ids
+            and await self._touch_accessed_experiences(kept_exp_ids)
+        ):
             kept = set(kept_exp_ids)
             for exp in experiences:
                 if exp.id in kept:
@@ -1250,8 +1280,11 @@ class IntelligenceLayer:
         )
 
         # Batch-increment access_count for all returned experiences.
-        if experiences:
-            await self.experience.touch_accessed([e.id for e in experiences])
+        if (
+            self.count_reads_as_use
+            and experiences
+            and await self._touch_accessed_experiences([e.id for e in experiences])
+        ):
             for exp in experiences:
                 exp.access_count += 1
 
