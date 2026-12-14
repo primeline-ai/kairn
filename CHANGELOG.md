@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix: a failed or interrupted write no longer leaves the shared connection inside a transaction (which pinned the WAL and blocked later writes). Requests on one server now run one at a time (measured: kn_recall median 1.8 ms before, 1.7 ms after, 300 nodes).
+
 ## 0.3.2 - 2026-11-07
 
 ### Changed

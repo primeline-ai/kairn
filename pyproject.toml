@@ -27,6 +27,7 @@ dependencies = [
     "rich>=13.0",
     "pyyaml>=6.0",
     "aiosqlite>=0.21",
+    "anyio>=4",
 ]
 
 [project.optional-dependencies]

@@ -11,7 +11,9 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
+import anyio
 from fastmcp import FastMCP
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from pydantic import Field
 
 from kairn.core.experience import ExperienceEngine
@@ -71,6 +73,49 @@ def _validate_experience_min_match(value: object) -> float:
     return floor
 
 
+class _TransactionGuard(Middleware):
+    def __init__(self, state: dict[str, Any]) -> None:
+        self._state = state
+        self._request_lock: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
+
+    async def on_request(self, context: MiddlewareContext, call_next: CallNext) -> Any:
+        loop = asyncio.get_running_loop()
+        if self._request_lock is None or self._request_lock[0] is not loop:
+            self._request_lock = (loop, asyncio.Lock())
+        async with self._request_lock[1]:
+            completed = False
+            try:
+                result = await call_next(context)
+                completed = True
+                return result
+            finally:
+                store = self._state.get("store")
+                if store is not None:
+                    in_transaction = False
+                    try:
+                        with anyio.CancelScope(shield=True):
+                            if not completed:
+                                # Let already scheduled writes reach the SQLite queue first.
+                                await asyncio.sleep(0)
+                            db = store.db
+                            try:
+                                in_transaction = db.in_transaction
+                            finally:
+                                if not completed or in_transaction:
+                                    await db.rollback()
+                    except Exception:
+                        logger.warning("Transaction cleanup failed after request", exc_info=True)
+                    else:
+                        if in_transaction:
+                            try:
+                                params = getattr(context.message, "params", context.message)
+                                name = getattr(params, "name", None) or getattr(params, "uri", None)
+                                request = name or context.method
+                            except Exception:
+                                request = "<unknown>"
+                            logger.warning("Ran transaction rollback after request %s", request)
+
+
 def create_server(db_path: str) -> FastMCP:
     """Create the FastMCP server: 22 tools.
 
@@ -78,11 +123,9 @@ def create_server(db_path: str) -> FastMCP:
     + 6 intelligence (kn_learn included, with candidates).
     """
     state: dict[str, Any] = {}
-    # _lock serializes lazy init/teardown ONLY - tool bodies run unserialized
-    # by design (weakness-audit rank 22). Correctness under concurrency is the
-    # storage layer's job (WAL + busy_timeout + single-statement atomic ops
-    # such as merge_route_node_id), not a server-wide mutex, which would
-    # serialize every read for no isolation gain.
+    # _lock protects lazy init and teardown. A separate request lock covers
+    # handlers and rollback on the shared connection so the next request
+    # cannot commit a failed request's rows (transaction guard cases 1-4 and 8b).
     _lock = asyncio.Lock()
 
     @asynccontextmanager
@@ -113,7 +156,9 @@ def create_server(db_path: str) -> FastMCP:
                 if store is not None:
                     await store.close()
 
-    mcp = FastMCP("kairn", version="0.3.2", lifespan=_lifespan)
+    mcp = FastMCP(
+        "kairn", version="0.3.2", lifespan=_lifespan, middleware=[_TransactionGuard(state)]
+    )
 
     async def _init() -> dict[str, Any]:
         async with _lock:
