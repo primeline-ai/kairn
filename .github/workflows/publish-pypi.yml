@@ -90,7 +90,7 @@ jobs:
           python -c "import kairn, sys; f = kairn.__file__; print(f); sys.exit(0 if 'site-packages' in f else 1)"
 
       - name: Test
-        run: pytest tests/ -q -o pythonpath= --deselect tests/test_p5_review_f3_f6_f7.py::test_positive_control_imports_come_from_this_worktree
+        run: pytest tests/ -q -o pythonpath= --deselect tests/test_p5_review_f3_f6_f7.py::test_positive_control_imports_come_from_this_worktree --deselect tests/test_transaction_guard.py::test_tests_run_against_this_checkout
 
   publish:
     needs: [build, test]
