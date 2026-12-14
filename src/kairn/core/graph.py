@@ -21,9 +21,10 @@ logger = logging.getLogger(__name__)
 class GraphEngine:
     """Knowledge graph operations over the storage backend."""
 
-    def __init__(self, store: StorageBackend, event_bus: EventBus) -> None:
+    def __init__(self, store: StorageBackend, event_bus: EventBus, *, auto_link: bool = True) -> None:
         self.store = store
         self.bus = event_bus
+        self.auto_link = auto_link
 
     async def add_node(
         self,
@@ -49,7 +50,8 @@ class GraphEngine:
             source_type=source_type,
         )
         await self.store.insert_node(node.to_storage())
-        await self._auto_link(node)
+        if self.auto_link:
+            await self._auto_link(node)
         await self.bus.emit(EventType.NODE_CREATED, {"node_id": node.id, "name": node.name})
         return node
 

@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Fix: a failed or interrupted write no longer leaves the shared connection inside a transaction (which pinned the WAL and blocked later writes). Requests on one server now run one at a time (measured: kn_recall median 1.8 ms before, 1.7 ms after, 300 nodes).
+- Added workspace settings for semantic recall vector write-back, concurrent MCP reads, experience access counting, and automatic graph links. Added `kairn learn --no-candidates` and a `verb` alias for `kn_judge`'s `relation`.
+- Failed experience use-count updates are logged and no longer fail reads.
+- Fix: a failed or interrupted write no longer leaves the shared connection inside a transaction (which pinned the WAL and blocked later writes). By default, requests on one server run one at a time (measured: kn_recall median 1.8 ms before, 1.7 ms after, 300 nodes).
 
 ## 0.3.2 - 2026-11-07
 

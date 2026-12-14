@@ -561,7 +561,7 @@ async def _build_intel_stack(db_path: Path):
     store = SQLiteStore(db_path, embedder=embedder, embedder_model=embedder_model)
     await store.initialize()
     bus = EventBus()
-    graph = GraphEngine(store, bus)
+    graph = GraphEngine(store, bus, auto_link=config.auto_link)
     router = ContextRouter(store, bus)
     memory_eng = ProjectMemory(store, bus)
     experience = ExperienceEngine(store, bus)
@@ -580,6 +580,8 @@ async def _build_intel_stack(db_path: Path):
         semantic_floor=config.semantic_recall_floor,
         experience_min_match=experience_min_match,
         semantic_top_n=config.semantic_recall_top_n,
+        semantic_writeback=config.semantic_writeback,
+        count_reads_as_use=config.count_reads_as_use,
     )
     return store, intel
 
@@ -644,6 +646,7 @@ def _run_json(coro_factory) -> None:
     default="knowledge",
     help="Namespace for multi-tenant isolation (default 'knowledge')",
 )
+@click.option("--no-candidates", is_flag=True, help="Skip the related-node candidate search")
 def learn(
     path: str,
     content: str,
@@ -652,6 +655,7 @@ def learn(
     confidence: str,
     tags: str | None,
     namespace: str,
+    no_candidates: bool,
 ) -> None:
     """Store knowledge.
 
@@ -671,6 +675,7 @@ def learn(
                 confidence=confidence,
                 tags=tag_list,
                 namespace=namespace,
+                with_candidates=not no_candidates,
             )
         finally:
             await store.close()

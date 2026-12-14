@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 import aiosqlite
+import anyio
 
 from kairn.storage._connect import open_connection
 from kairn.storage.base import StorageBackend
@@ -104,6 +107,9 @@ class SQLiteStore(StorageBackend):
         self.db_path = db_path
         self.wal_mode = wal_mode
         self._db: aiosqlite.Connection | None = None
+        self._request_db: ContextVar[aiosqlite.Connection | None] = ContextVar(
+            "request_db", default=None
+        )
         # Optional local-embedding support for the semantic_recall flag. When
         # set (flag ON), node writes carry an embed-at-write side effect and
         # the vector is stamped with embedder_model. None (flag OFF) => this
@@ -116,15 +122,9 @@ class SQLiteStore(StorageBackend):
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._db = await open_connection(self.db_path)
         try:
-            self._db.row_factory = aiosqlite.Row
-
             if self.wal_mode:
                 await self._db.execute("PRAGMA journal_mode=WAL")
-            await self._db.execute("PRAGMA foreign_keys=ON")
-            # 5s busy-wait instead of an instant SQLITE_BUSY error: the CLI,
-            # MCP server and HTTP bridges can hold connections to the same
-            # workspace db concurrently (weakness-audit rank 23).
-            await self._db.execute("PRAGMA busy_timeout=5000")
+            await self._configure_connection(self._db)
 
             # Apply workspace schema
             schema_sql = _load_sql("workspace.sql")
@@ -147,6 +147,26 @@ class SQLiteStore(StorageBackend):
             await db.close()
             raise
         logger.info("Initialized SQLite store at %s", self.db_path)
+
+    @staticmethod
+    async def _configure_connection(db: aiosqlite.Connection) -> None:
+        db.row_factory = aiosqlite.Row
+        await db.execute("PRAGMA foreign_keys=ON")
+        # Allow concurrent server and CLI connections to wait for a writer.
+        await db.execute("PRAGMA busy_timeout=5000")
+
+    @asynccontextmanager
+    async def isolated_connection(self) -> AsyncIterator[None]:
+        """Give an unlocked request its own connection, including any writes."""
+        db = await open_connection(self.db_path)
+        token = self._request_db.set(db)
+        try:
+            await self._configure_connection(db)
+            yield
+        finally:
+            self._request_db.reset(token)
+            with anyio.CancelScope(shield=True):
+                await db.close()
 
     async def _migrate_schema(self) -> None:
         """Apply idempotent schema migrations for older databases.
@@ -252,9 +272,10 @@ class SQLiteStore(StorageBackend):
 
     @property
     def db(self) -> aiosqlite.Connection:
-        if self._db is None:
+        db = self._request_db.get() or self._db
+        if db is None:
             raise RuntimeError("Store not initialized. Call initialize() first.")
-        return self._db
+        return db
 
     # --- Node operations ---
 
@@ -327,6 +348,50 @@ class SQLiteStore(StorageBackend):
         if not text:
             return []
         return await self._query_nodes_fts(text, namespace=namespace, limit=limit)
+
+    async def save_recall_embeddings(
+        self, model: str, candidates: list[tuple[dict[str, Any], list[float]]]
+    ) -> None:
+        """Save computed vectors for candidates whose text and vector are unchanged."""
+        from kairn.core.embeddings import pack_vector
+
+        updates = [(row, pack_vector(vector)) for row, vector in candidates]
+        db = self.db
+        if db.in_transaction:
+            raise RuntimeError("Embedding write-back requires a clean connection")
+
+        replaced = []
+        try:
+            for row, blob in updates:
+                old_model = row.get("embedding_model")
+                old_blob = row.get("embedding")
+                async with db.execute(
+                    """UPDATE nodes SET embedding = ?, embedding_model = ?
+                       WHERE id = ? AND deleted_at IS NULL
+                         AND name IS ? AND description IS ?
+                         AND embedding IS ? AND embedding_model IS ?
+                         AND (embedding IS NULL OR embedding_model IS NOT ?)""",
+                    (
+                        blob,
+                        model,
+                        row["id"],
+                        row["name"],
+                        row.get("description"),
+                        old_blob,
+                        old_model,
+                        model,
+                    ),
+                ) as cursor:
+                    if cursor.rowcount > 0 and old_blob is not None and old_model != model:
+                        replaced.append((row["id"], old_model))
+            await db.commit()
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                await db.rollback()
+            raise
+
+        for node_id, old_model in replaced:
+            logger.info("Replaced recall embedding for node %s (%s -> %s)", node_id, old_model, model)
 
     async def get_node(self, node_id: str) -> dict[str, Any] | None:
         cursor = await self.db.execute(
@@ -850,14 +915,23 @@ class SQLiteStore(StorageBackend):
         # limit is 32766 (SQLITE_MAX_VARIABLE_NUMBER) on modern builds;
         # if typical call sites ever exceed ~10k IDs in a single batch,
         # chunk the list before calling.
-        cursor = await self.db.execute(
-            f"""UPDATE experiences
-                SET access_count = access_count + 1,
-                    last_accessed = datetime('now')
-                WHERE id IN ({placeholders})""",
-            list(exp_ids),
-        )
-        await self.db.commit()
+        db = self.db
+        try:
+            cursor = await db.execute(
+                f"""UPDATE experiences
+                    SET access_count = access_count + 1,
+                        last_accessed = datetime('now')
+                    WHERE id IN ({placeholders})""",
+                list(exp_ids),
+            )
+            await db.commit()
+        except Exception:
+            try:
+                if db.in_transaction:
+                    await db.rollback()
+            except Exception:
+                logger.warning("Failed to roll back experience use-count update", exc_info=True)
+            raise
         return cursor.rowcount or 0
 
     async def delete_experience(self, exp_id: str) -> bool:

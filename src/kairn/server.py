@@ -6,9 +6,10 @@ import asyncio
 import json
 import logging
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any
 
 import anyio
@@ -16,6 +17,7 @@ from fastmcp import FastMCP
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from pydantic import Field
 
+from kairn.config import Config
 from kairn.core.experience import ExperienceEngine
 from kairn.core.graph import GraphEngine
 from kairn.core.ideas import IdeaEngine
@@ -74,46 +76,78 @@ def _validate_experience_min_match(value: object) -> float:
 
 
 class _TransactionGuard(Middleware):
-    def __init__(self, state: dict[str, Any]) -> None:
+    _READ_TOOLS = frozenset(
+        {
+            "kn_context",
+            "kn_crossref",
+            "kn_doctor",
+            "kn_ideas",
+            "kn_memories",
+            "kn_query",
+            "kn_recall",
+            "kn_related",
+            "kn_status",
+        }
+    )
+
+    def __init__(
+        self,
+        state: dict[str, Any],
+        unlocked_read_store: Callable[[], Awaitable[SQLiteStore | None]],
+    ) -> None:
         self._state = state
+        self._unlocked_read_store = unlocked_read_store
         self._request_lock: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
 
     async def on_request(self, context: MiddlewareContext, call_next: CallNext) -> Any:
+        if context.method == "tools/call":
+            params = getattr(context.message, "params", context.message)
+            if getattr(params, "name", None) in self._READ_TOOLS:
+                store = await self._unlocked_read_store()
+                if store is not None:
+                    # Reads can log access, update counters, or save embeddings.
+                    # Their cleanup must never roll back the shared writer connection.
+                    async with store.isolated_connection():
+                        return await self._run_and_cleanup(context, call_next)
+
         loop = asyncio.get_running_loop()
         if self._request_lock is None or self._request_lock[0] is not loop:
             self._request_lock = (loop, asyncio.Lock())
         async with self._request_lock[1]:
-            completed = False
-            try:
-                result = await call_next(context)
-                completed = True
-                return result
-            finally:
-                store = self._state.get("store")
-                if store is not None:
-                    in_transaction = False
-                    try:
-                        with anyio.CancelScope(shield=True):
-                            if not completed:
-                                # Let already scheduled writes reach the SQLite queue first.
-                                await asyncio.sleep(0)
-                            db = store.db
-                            try:
-                                in_transaction = db.in_transaction
-                            finally:
-                                if not completed or in_transaction:
-                                    await db.rollback()
-                    except Exception:
-                        logger.warning("Transaction cleanup failed after request", exc_info=True)
-                    else:
-                        if in_transaction:
-                            try:
-                                params = getattr(context.message, "params", context.message)
-                                name = getattr(params, "name", None) or getattr(params, "uri", None)
-                                request = name or context.method
-                            except Exception:
-                                request = "<unknown>"
-                            logger.warning("Ran transaction rollback after request %s", request)
+            return await self._run_and_cleanup(context, call_next)
+
+    async def _run_and_cleanup(self, context: MiddlewareContext, call_next: CallNext) -> Any:
+        completed = False
+        try:
+            result = await call_next(context)
+            completed = True
+            return result
+        finally:
+            store = self._state.get("store")
+            if store is not None:
+                in_transaction = False
+                try:
+                    with anyio.CancelScope(shield=True):
+                        if not completed:
+                            # Let already scheduled writes reach the SQLite queue first.
+                            await asyncio.sleep(0)
+                        db = store.db
+                        try:
+                            in_transaction = db.in_transaction
+                        finally:
+                            if not completed or in_transaction:
+                                await db.rollback()
+                except Exception:
+                    logger.warning("Transaction cleanup failed after request", exc_info=True)
+                else:
+                    if in_transaction:
+                        try:
+                            params = getattr(context.message, "params", context.message)
+                            name = getattr(params, "name", None) or getattr(params, "uri", None)
+                            request = name or context.method
+                        except Exception:
+                            request = "<unknown>"
+                        logger.warning("Ran transaction rollback after request %s", request)
 
 
 def create_server(db_path: str) -> FastMCP:
@@ -156,21 +190,16 @@ def create_server(db_path: str) -> FastMCP:
                 if store is not None:
                     await store.close()
 
-    mcp = FastMCP(
-        "kairn", version="0.3.2", lifespan=_lifespan, middleware=[_TransactionGuard(state)]
-    )
+    db = Path(db_path)
 
-    async def _init() -> dict[str, Any]:
+    async def _init(config: Config | None = None) -> dict[str, Any]:
         async with _lock:
             if "init_failed" in state:
                 raise RuntimeError(f"Kairn init previously failed for {db_path}")
             if "graph" not in state:
-                from pathlib import Path
-
-                from kairn.config import Config
                 from kairn.core.embeddings import embedder_from_config
 
-                config = Config.load(Path(db_path).parent)
+                config = config if config is not None else Config.load(db.parent)
                 # Fail loud BEFORE the store is opened: an out-of-range
                 # floor used to empty every recall silently.
                 experience_min_match = _validate_experience_min_match(
@@ -179,7 +208,7 @@ def create_server(db_path: str) -> FastMCP:
                 embedder, embedder_model = embedder_from_config(config)
                 try:
                     store = SQLiteStore(
-                        Path(db_path), embedder=embedder, embedder_model=embedder_model
+                        db, embedder=embedder, embedder_model=embedder_model
                     )
                     await store.initialize()
                 except Exception as e:
@@ -189,7 +218,7 @@ def create_server(db_path: str) -> FastMCP:
                 bus = EventBus()
                 state["store"] = store
                 state["bus"] = bus
-                graph = GraphEngine(store, bus)
+                graph = GraphEngine(store, bus, auto_link=config.auto_link)
                 router = ContextRouter(store, bus)
                 memory = ProjectMemory(store, bus)
                 experience = ExperienceEngine(store, bus)
@@ -213,8 +242,25 @@ def create_server(db_path: str) -> FastMCP:
                     semantic_floor=config.semantic_recall_floor,
                     experience_min_match=experience_min_match,
                     semantic_top_n=config.semantic_recall_top_n,
+                    semantic_writeback=config.semantic_writeback,
+                    count_reads_as_use=config.count_reads_as_use,
                 )
+                state["config"] = config
         return state
+
+    async def _unlocked_read_store() -> SQLiteStore | None:
+        config = state.get("config") or Config.load(db.parent)
+        # SQLite gives each connection to :memory: its own database.
+        if not config.unlocked_reads or db == Path(":memory:"):
+            return None
+        return (await _init(config))["store"]
+
+    mcp = FastMCP(
+        "kairn",
+        version="0.3.2",
+        lifespan=_lifespan,
+        middleware=[_TransactionGuard(state, _unlocked_read_store)],
+    )
 
     @mcp.tool()
     async def kn_add(
@@ -313,12 +359,12 @@ def create_server(db_path: str) -> FastMCP:
         source_id: Annotated[str, Field(description="Source node ID")],
         target_id: Annotated[str, Field(description="Target node ID")],
         relation: Annotated[
-            str,
+            str | None,
             Field(
                 description="One of the 5 canonical verbs: "
                 "conflicts_with, supersedes, compatible, scoped, related",
             ),
-        ],
+        ] = None,
         reason: Annotated[
             str | None,
             Field(
@@ -333,6 +379,7 @@ def create_server(db_path: str) -> FastMCP:
                 le=1.0,
             ),
         ] = 1.0,
+        verb: Annotated[str | None, Field(description="Alias for relation")] = None,
     ) -> str:
         """Record a typed relationship judgment between two nodes.
 
@@ -347,13 +394,16 @@ def create_server(db_path: str) -> FastMCP:
             return _json({"_v": "1.0", "error": "source_id is required"})
         if not target_id or not target_id.strip():
             return _json({"_v": "1.0", "error": "target_id is required"})
-        if not relation or not relation.strip():
-            return _json({"_v": "1.0", "error": "relation is required"})
-
         # Normalize to lowercase to match CLI behavior (click.Choice
         # uses case_sensitive=False). Without this, kn_judge(relation="Compatible")
         # would error while `kairn judge --relation Compatible` would succeed.
-        relation = relation.strip().lower()
+        relation = relation.strip().lower() if relation is not None else None
+        verb = verb.strip().lower() if verb is not None else None
+        if relation is not None and verb is not None and relation != verb:
+            return _json({"_v": "1.0", "error": "relation and verb must agree"})
+        relation = relation if relation is not None else verb
+        if not relation:
+            return _json({"_v": "1.0", "error": "relation is required"})
 
         s = await _init()
         properties = {"reason": reason} if reason else None
