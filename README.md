@@ -1,5 +1,7 @@
 # Kairn
 
+A free memory server that keeps decisions, solutions and facts in a local knowledge graph, for Claude Code and other MCP clients. For people who explain their project again in every new session. How it works: [primeline.cc/system/kairn](https://primeline.cc/system/kairn)
+
 
 ![kairn](https://raw.githubusercontent.com/primeline-ai/kairn/main/assets/hero.png)
 
